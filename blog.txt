@@ -1,0 +1,339 @@
+/**
+ * Cloudflare Worker 纯博客系统（无图片上传，仅文章）只需要 D1 绑定变量名称： BLOG_D1
+ * 默认管理员密码：secret（可设置环境变量 ADMIN_PASSWORD 修改）
+ */
+
+function escapeHtml(str) {
+  if (!str) return "";
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function escapeAttr(str) {
+  if (!str) return "";
+  return str.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function html(body) {
+  return new Response(body, { headers: { "content-type": "text/html;charset=utf-8" } });
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+}
+
+function md(mdText) {
+  if (!mdText) return "";
+  let h = mdText.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  h = h.replace(/^### (.*)$/gm, "<h3>$1</h3>").replace(/^## (.*)$/gm, "<h2>$1</h2>").replace(/^# (.*)$/gm, "<h1>$1</h1>");
+  h = h.replace(/\*\*(.*?)\*\*/g, "<b>$1</b>").replace(/\*(.*?)\*/g, "<i>$1</i>");
+  h = h.replace(/\[(.*?)\]\((.*?)\)/g, (_, t, u) => `<a href="${escapeAttr(u)}">${t}</a>`);
+  h = h.replace(/\n/g, "<br>");
+  return h;
+}
+
+const baseStyle = `
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #f9fafb; color: #1f2937; position: relative; }
+  a { color: #2563eb; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1, h2 { border-bottom: 2px solid #e5e7eb; padding-bottom: 8px; }
+  button, .button { background: #2563eb; color: white; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  .danger { background: #dc2626; }
+  .danger:hover { background: #b91c1c; }
+  input, textarea { width: 100%; padding: 8px; margin: 6px 0 12px; border: 1px solid #d1d5db; border-radius: 6px; }
+  .card { background: white; border-radius: 12px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+  .post-list-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .post-title { font-weight: 600; flex: 1; }
+  .post-actions { display: flex; gap: 8px; }
+  .admin-btn { position: absolute; top: 20px; right: 20px; background: #2563eb; color: white; padding: 6px 12px; border-radius: 20px; font-size: 14px; }
+  .nav { margin-bottom: 20px; }
+  .editor-toolbar { display: flex; gap: 8px; margin-bottom: 8px; }
+  .editor-toolbar button { background: #e5e7eb; color: #1f2937; padding: 4px 12px; font-size: 12px; }
+</style>
+`;
+
+async function ensureTable(DB) {
+  await DB.prepare(`CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    content TEXT,
+    created_at INTEGER NOT NULL
+  )`).run();
+}
+
+async function handleRequest(request, env) {
+  try {
+    const ADMIN_PASSWORD = env.ADMIN_PASSWORD || "secret";
+    const DB = env.BLOG_D1;
+    if (!DB) return new Response("Missing D1 binding", { status: 500 });
+
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+
+    await ensureTable(DB);
+
+    // 发布文章
+    if (path === "/api/publish" && method === "POST") {
+      const auth = request.headers.get("Authorization");
+      if (auth !== "Bearer " + ADMIN_PASSWORD) {
+        return json({ error: "unauthorized", message: "密码错误" }, 401);
+      }
+      const formData = await request.formData();
+      const title = formData.get("title") || "";
+      const content = formData.get("content") || "";
+      await DB.prepare("INSERT INTO posts (title, content, created_at) VALUES (?, ?, ?)")
+        .bind(title, content, Date.now()).run();
+      return json({ ok: true });
+    }
+
+    // 获取单篇文章（编辑用）
+    if (path.startsWith("/api/post/") && method === "GET") {
+      const auth = request.headers.get("Authorization");
+      if (auth !== "Bearer " + ADMIN_PASSWORD) return json({ error: "unauthorized" }, 401);
+      const id = path.split("/")[3];
+      const post = await DB.prepare("SELECT * FROM posts WHERE id = ?").bind(id).first();
+      if (!post) return json({ error: "not found" }, 404);
+      return json(post);
+    }
+
+    // 更新文章
+    if (path.startsWith("/api/post/") && method === "PUT") {
+      const auth = request.headers.get("Authorization");
+      if (auth !== "Bearer " + ADMIN_PASSWORD) return json({ error: "unauthorized" }, 401);
+      const id = path.split("/")[3];
+      const body = await request.json();
+      const { title, content } = body;
+      if (!title) return json({ error: "title required" }, 400);
+      await DB.prepare("UPDATE posts SET title = ?, content = ? WHERE id = ?").bind(title, content || "", id).run();
+      return json({ ok: true });
+    }
+
+    // 删除文章
+    if (path.startsWith("/api/post/") && method === "DELETE") {
+      const auth = request.headers.get("Authorization");
+      if (auth !== "Bearer " + ADMIN_PASSWORD) return json({ error: "unauthorized" }, 401);
+      const id = path.split("/")[3];
+      await DB.prepare("DELETE FROM posts WHERE id = ?").bind(id).run();
+      return json({ ok: true });
+    }
+
+    // 文章前台展示
+    if (path.startsWith("/post/")) {
+      const id = path.split("/")[2];
+      const post = await DB.prepare("SELECT * FROM posts WHERE id=?").bind(id).first();
+      if (!post) return new Response("404");
+      const body = md(post.content);
+      const safeTitle = escapeHtml(post.title);
+      return html(`
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><title>${safeTitle}</title>${baseStyle}</head>
+        <body>
+          <a href="/admin" class="admin-btn">管理</a>
+          <div class="nav"><a href="/">← 首页</a></div>
+          <h1>${safeTitle}</h1>
+          ${body}
+        </body>
+        </html>
+      `);
+    }
+
+    // 管理后台（发布 + 列表）
+    if (path === "/admin") {
+      const { results } = await DB.prepare("SELECT * FROM posts ORDER BY created_at DESC").all();
+      const rows = results.map(post => `
+        <div class="card post-list-item">
+          <div class="post-title"><strong>${escapeHtml(post.title)}</strong></div>
+          <div class="post-actions">
+            <button class="edit-btn" data-id="${post.id}" data-title="${escapeAttr(post.title)}" data-content="${escapeAttr(post.content || '')}">编辑</button>
+            <button class="delete-btn danger" data-id="${post.id}">删除</button>
+          </div>
+        </div>
+      `).join("");
+      return html(`
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><title>管理后台</title>${baseStyle}</head>
+        <body>
+          <a href="/" class="admin-btn">返回首页</a>
+          <h1>发布新文章</h1>
+          <div class="card">
+            <form id="publishForm">
+              <input name="title" placeholder="标题" required>
+              <div class="editor-toolbar">
+                <button type="button" id="insertLinkBtn">🔗 插入链接</button>
+              </div>
+              <textarea name="content" placeholder="Markdown 正文" rows="10" id="contentInput"></textarea>
+              <input type="password" id="adminPassword" placeholder="管理员密码 (默认 secret)" required>
+              <button type="submit">发布</button>
+            </form>
+          </div>
+          <h2>所有文章</h2>
+          <div id="postList">${rows || "<p>暂无文章</p>"}</div>
+
+          <!-- 编辑模态框 -->
+          <div id="editModal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); justify-content:center; align-items:center; z-index:1000;">
+            <div style="background:white; max-width:600px; width:90%; border-radius:16px; padding:24px;">
+              <h3>编辑文章</h3>
+              <input id="editTitle" placeholder="标题" style="width:100%; margin-bottom:12px;">
+              <div class="editor-toolbar">
+                <button type="button" id="editInsertLinkBtn">🔗 插入链接</button>
+              </div>
+              <textarea id="editContent" placeholder="正文" rows="8" style="width:100%;"></textarea>
+              <input type="password" id="editPassword" placeholder="管理员密码 (默认 secret)" style="margin:12px 0;">
+              <div style="display:flex; gap:8px; justify-content:flex-end;">
+                <button id="saveEditBtn">保存</button>
+                <button id="cancelEditBtn" class="secondary">取消</button>
+              </div>
+            </div>
+          </div>
+
+          <script>
+            const publishForm = document.getElementById('publishForm');
+            const contentInput = document.getElementById('contentInput');
+            const adminPassword = document.getElementById('adminPassword');
+            const editModal = document.getElementById('editModal');
+            const editTitle = document.getElementById('editTitle');
+            const editContent = document.getElementById('editContent');
+            const editPassword = document.getElementById('editPassword');
+            let currentEditId = null;
+
+            function insertAtCursor(text) {
+              const start = contentInput.selectionStart;
+              const end = contentInput.selectionEnd;
+              const value = contentInput.value;
+              contentInput.value = value.substring(0, start) + text + value.substring(end);
+              contentInput.selectionStart = contentInput.selectionEnd = start + text.length;
+              contentInput.focus();
+            }
+
+            document.getElementById('insertLinkBtn').onclick = () => {
+              const linkText = prompt("链接文字", "点击访问");
+              if (!linkText) return;
+              const linkUrl = prompt("链接地址", "https://");
+              if (!linkUrl) return;
+              insertAtCursor(\`[\${linkText}](\${linkUrl})\`);
+            };
+
+            publishForm.onsubmit = async (e) => {
+              e.preventDefault();
+              let pwd = adminPassword.value.trim();
+              if (!pwd) { alert("请输入密码"); return; }
+              const fd = new FormData(publishForm);
+              const res = await fetch('/api/publish', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer ' + pwd },
+                body: fd
+              });
+              const data = await res.json();
+              if (data.ok) {
+                alert("发布成功");
+                location.reload();
+              } else {
+                alert("发布失败: " + (data.message || data.error || "密码错误"));
+              }
+            };
+
+            function insertAtCursorEdit(text) {
+              const start = editContent.selectionStart;
+              const end = editContent.selectionEnd;
+              const value = editContent.value;
+              editContent.value = value.substring(0, start) + text + value.substring(end);
+              editContent.selectionStart = editContent.selectionEnd = start + text.length;
+              editContent.focus();
+            }
+
+            document.getElementById('editInsertLinkBtn').onclick = () => {
+              const linkText = prompt("链接文字", "点击访问");
+              if (!linkText) return;
+              const linkUrl = prompt("链接地址", "https://");
+              if (!linkUrl) return;
+              insertAtCursorEdit(\`[\${linkText}](\${linkUrl})\`);
+            };
+
+            function bindEditDelete() {
+              document.querySelectorAll('.edit-btn').forEach(btn => {
+                btn.onclick = () => {
+                  currentEditId = btn.dataset.id;
+                  editTitle.value = btn.dataset.title;
+                  editContent.value = btn.dataset.content;
+                  editModal.style.display = 'flex';
+                };
+              });
+              document.querySelectorAll('.delete-btn').forEach(btn => {
+                btn.onclick = async () => {
+                  if (!confirm("确定删除？")) return;
+                  let pwd = prompt("管理员密码 (默认 secret)");
+                  if (!pwd) return;
+                  pwd = pwd.trim();
+                  const res = await fetch('/api/post/' + btn.dataset.id, {
+                    method: 'DELETE',
+                    headers: { 'Authorization': 'Bearer ' + pwd }
+                  });
+                  const data = await res.json();
+                  if (data.ok) {
+                    alert("删除成功");
+                    location.reload();
+                  } else {
+                    alert("删除失败: " + (data.message || data.error));
+                  }
+                };
+              });
+            }
+            bindEditDelete();
+
+            document.getElementById('saveEditBtn').onclick = async () => {
+              let pwd = editPassword.value.trim();
+              if (!pwd) { alert("请输入密码"); return; }
+              const res = await fetch('/api/post/' + currentEditId, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + pwd },
+                body: JSON.stringify({ title: editTitle.value, content: editContent.value })
+              });
+              const data = await res.json();
+              if (data.ok) {
+                alert("保存成功");
+                location.reload();
+              } else {
+                alert("保存失败: " + (data.message || data.error));
+              }
+            };
+            document.getElementById('cancelEditBtn').onclick = () => { editModal.style.display = 'none'; };
+          </script>
+        </body>
+        </html>
+      `);
+    }
+
+    // 首页
+    if (path === "/") {
+      const { results } = await DB.prepare("SELECT * FROM posts ORDER BY created_at DESC").all();
+      const listHtml = results.map(post => `<div class="card"><a href="/post/${post.id}"><strong>${escapeHtml(post.title)}</strong></a></div>`).join("");
+      return html(`
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><title>我的博客</title>${baseStyle}</head>
+        <body>
+          <a href="/admin" class="admin-btn">管理</a>
+          <h1>我的博客</h1>
+          ${listHtml || "<p>暂无文章</p>"}
+        </body>
+        </html>
+      `);
+    }
+
+    return new Response("404", { status: 404 });
+  } catch (err) {
+    console.error(err);
+    return new Response(`Error: ${err.message}`, { status: 500 });
+  }
+}
+
+export default {
+  fetch(request, env, ctx) {
+    return handleRequest(request, env);
+  }
+};
